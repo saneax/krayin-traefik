@@ -29,19 +29,15 @@ use agenticone\Lead\Repositories\TypeRepository;
 use agenticone\Lead\Services\MagicAIService;
 use agenticone\Tag\Repositories\TagRepository;
 use agenticone\User\Repositories\UserRepository;
+use App\Models\User;
+use App\Models\LeadAuditLog;
+use App\Notifications\LeadStageChanged;
+use Illuminate\Support\Facades\Notification;
 
 class LeadController extends Controller
 {
-    /**
-     * Const variable for supported types.
-     */
     const SUPPORTED_TYPES = 'pdf,bmp,jpeg,jpg,png,webp';
 
-    /**
-     * Create a new controller instance.
-     *
-     * @return void
-     */
     public function __construct(
         protected UserRepository $userRepository,
         protected AttributeRepository $attributeRepository,
@@ -56,91 +52,288 @@ class LeadController extends Controller
         request()->request->add(['entity_type' => 'leads']);
     }
 
-    /**
-     * Display a listing of the resource.
-     */
-    public function index()
-    {
-        if (request()->ajax()) {
-            return datagrid(LeadDataGrid::class)->process();
-        }
+    /* ============================================================
+       ✅ KANBAN + CRUD (UNCHANGED)
+    ============================================================ */
 
-        if (request('pipeline_id')) {
-            $pipeline = $this->pipelineRepository->find(request('pipeline_id'));
-        } else {
-            $pipeline = $this->pipelineRepository->getDefaultPipeline();
-        }
+    // public function index()
+    // {
+    //     if (request()->ajax()) {
+    //         return datagrid(LeadDataGrid::class)->process();
+    //     }
 
-        return view('admin::leads.index', [
-            'pipeline' => $pipeline,
-            'columns'  => $this->getKanbanColumns(),
-        ]);
+
+
+       
+    //     //echo auth()->user()->role?->name;
+    //     //$isAdmin = auth()->user()->role?->name === 'administrator';;
+    //     //echo $isAdmin;
+    //     //exit();
+
+    //     $pipeline = request('pipeline_id')
+    //         ? $this->pipelineRepository->find(request('pipeline_id'))
+    //         : $this->pipelineRepository->getDefaultPipeline();
+
+    //     return view('admin::leads.index', [
+    //         'pipeline' => $pipeline,
+    //         'columns'  => $this->getKanbanColumns(),
+    //     ]);
+    // }
+
+public function index()
+{
+    if (request()->ajax()) {
+        return datagrid(LeadDataGrid::class)->process();
     }
+
+    $user = auth()->user();
+    $pipeline = null;
+
+    /**
+     * --------------------------------------
+     * ADMIN → See default pipeline
+     * --------------------------------------
+     */
+    if ($user->role?->name === 'Administrator') {
+        $pipeline = $this->pipelineRepository->getDefaultPipeline();
+    } else {
+        /**
+         * --------------------------------------
+         * NON-ADMIN → allowed pipelines:
+         *  - role_id = user's role
+         *  - role_id = null (public)
+         * --------------------------------------
+         */
+        $allowedPipelines = $this->pipelineRepository->findWhere([
+            ['role_id', '=', $user->role_id],
+        ]);
+
+        $publicPipelines = $this->pipelineRepository->findWhere([
+            ['role_id', '=', null],
+        ]);
+
+        $pipelines = $allowedPipelines->merge($publicPipelines);
+
+        // fallback if no pipelines match
+        $pipeline = $pipelines->first() ?? $this->pipelineRepository->getDefaultPipeline();
+    }
+
+    /**
+     * --------------------------------------
+     * pipeline_id from request overrides all
+     * BUT must be allowed for this user
+     * --------------------------------------
+     */
+    if ($requestedId = request('pipeline_id')) {
+        $selected = $this->pipelineRepository->find($requestedId);
+
+        // if admin OR selected pipeline is allowed
+        if (
+            $user->role?->name === 'Administrator'
+            || $selected?->role_id === null
+            || $selected?->role_id === $user->role_id
+        ) {
+            $pipeline = $selected;
+        }
+    }
+
+    return view('admin::leads.index', [
+        'pipeline'  => $pipeline,
+        'columns'   => $this->getKanbanColumns(),
+    ]);
+}
+
+
+// class LeadController extends Controller
+// {
+//     /**
+//      * Const variable for supported types.
+//      */
+//     const SUPPORTED_TYPES = 'pdf,bmp,jpeg,jpg,png,webp';
+
+//     /**
+//      * Create a new controller instance.
+//      *
+//      * @return void
+//      */
+//     public function __construct(
+//         protected UserRepository $userRepository,
+//         protected AttributeRepository $attributeRepository,
+//         protected SourceRepository $sourceRepository,
+//         protected TypeRepository $typeRepository,
+//         protected PipelineRepository $pipelineRepository,
+//         protected StageRepository $stageRepository,
+//         protected LeadRepository $leadRepository,
+//         protected ProductRepository $productRepository,
+//         protected PersonRepository $personRepository
+//     ) {
+//         request()->request->add(['entity_type' => 'leads']);
+//     }
+
+//     /**
+//      * Display a listing of the resource.
+//      */
+//     public function index()
+//     {
+//         if (request()->ajax()) {
+//             return datagrid(LeadDataGrid::class)->process();
+//         }
+
+//         if (request('pipeline_id')) {
+//             $pipeline = $this->pipelineRepository->find(request('pipeline_id'));
+//         } else {
+//             $pipeline = $this->pipelineRepository->getDefaultPipeline();
+//         }
+
+//         return view('admin::leads.index', [
+//             'pipeline' => $pipeline,
+//             'columns'  => $this->getKanbanColumns(),
+//         ]);
+//     }
 
     /**
      * Returns a listing of the resource.
      */
-    public function get(): JsonResponse
-    {
-        if (request()->query('pipeline_id')) {
-            $pipeline = $this->pipelineRepository->find(request()->query('pipeline_id'));
-        } else {
-            $pipeline = $this->pipelineRepository->getDefaultPipeline();
-        }
+public function get(): JsonResponse
+{
+    $user = auth()->user();
+    $pipeline = null;
 
-        if ($stageId = request()->query('pipeline_stage_id')) {
-            $stages = $pipeline->stages->where('id', request()->query('pipeline_stage_id'));
-        } else {
-            $stages = $pipeline->stages;
-        }
-
-        foreach ($stages as $stage) {
-            /**
-             * We have to create a new instance of the lead repository every time, which is
-             * why we're not using the injected one.
-             */
-            $query = app(LeadRepository::class)
-                ->pushCriteria(app(RequestCriteria::class))
-                ->where([
-                    'lead_pipeline_id'       => $pipeline->id,
-                    'lead_pipeline_stage_id' => $stage->id,
-                ]);
-
-            if ($userIds = bouncer()->getAuthorizedUserIds()) {
-                $query->whereIn('leads.user_id', $userIds);
-            }
-
-            $stage->lead_value = (clone $query)->sum('lead_value');
-
-            $data[$stage->sort_order] = (new StageResource($stage))->jsonSerialize();
-
-            $data[$stage->sort_order]['leads'] = [
-                'data' => LeadResource::collection($paginator = $query->with([
-                    'tags',
-                    'type',
-                    'source',
-                    'user',
-                    'person',
-                    'person.organization',
-                    'pipeline',
-                    'pipeline.stages',
-                    'stage',
-                    'attribute_values',
-                ])->paginate(10)),
-
-                'meta' => [
-                    'current_page' => $paginator->currentPage(),
-                    'from'         => $paginator->firstItem(),
-                    'last_page'    => $paginator->lastPage(),
-                    'per_page'     => $paginator->perPage(),
-                    'to'           => $paginator->lastItem(),
-                    'total'        => $paginator->total(),
-                ],
-            ];
-        }
-
-        return response()->json($data);
+    /**
+     * If pipeline_id provided
+     */
+    if ($reqId = request()->query('pipeline_id')) {
+        $pipeline = $this->pipelineRepository->find($reqId);
     }
+
+    if (!$pipeline) {
+        if ($user->role?->name === 'Administrator') {
+            $pipeline = $this->pipelineRepository->getDefaultPipeline();
+        } else {
+            // Allowed pipelines (role-based + public)
+            $allowed = $this->pipelineRepository->findWhere([
+                ['role_id', '=', $user->role_id],
+            ]);
+
+            $public = $this->pipelineRepository->findWhere([
+                ['role_id', '=', null],
+            ]);
+
+            $pipeline = $allowed->merge($public)->first();
+        }
+    }
+
+    if (!$pipeline) {
+        return response()->json(['message' => 'No pipelines available'], 404);
+    }
+
+    /**
+     * Stage filtering
+     */
+    $stages = request()->query('pipeline_stage_id')
+        ? $pipeline->stages->where('id', request()->query('pipeline_stage_id'))
+        : $pipeline->stages;
+
+    $data = [];
+
+    /**
+     * Build response per stage
+     */
+    foreach ($stages as $stage) {
+
+        $query = app(LeadRepository::class)
+            ->pushCriteria(app(RequestCriteria::class))
+            ->where([
+                'lead_pipeline_id'       => $pipeline->id,
+                'lead_pipeline_stage_id' => $stage->id,
+            ]);
+
+        if ($userIds = bouncer()->getAuthorizedUserIds()) {
+            $query->whereIn('leads.user_id', $userIds);
+        }
+
+        $stage->lead_value = (clone $query)->sum('lead_value');
+
+        $data[$stage->sort_order] = (new StageResource($stage))->jsonSerialize();
+
+        $paginator = $query->with([
+            'tags',
+            'type',
+            'source',
+            'user',
+            'person',
+            'person.organization',
+            'pipeline',
+            'pipeline.stages',
+            'stage',
+            'attribute_values',
+        ])->paginate(10);
+
+        $data[$stage->sort_order]['leads'] = [
+            'data' => LeadResource::collection($paginator),
+            'meta' => [
+                'current_page' => $paginator->currentPage(),
+                'from'         => $paginator->firstItem(),
+                'last_page'    => $paginator->lastPage(),
+                'per_page'     => $paginator->perPage(),
+                'to'           => $paginator->lastItem(),
+                'total'        => $paginator->total(),
+            ],
+        ];
+    }
+
+    return response()->json($data);
+}
+
+
+    //     public function get(): JsonResponse
+    // {
+    //     $pipeline = request()->query('pipeline_id')
+    //         ? $this->pipelineRepository->find(request()->query('pipeline_id'))
+    //         : $this->pipelineRepository->getDefaultPipeline();
+
+    //     $stages = request()->query('pipeline_stage_id')
+    //         ? $pipeline->stages->where('id', request()->query('pipeline_stage_id'))
+    //         : $pipeline->stages;
+
+    //     foreach ($stages as $stage) {
+
+    //         $query = app(LeadRepository::class)
+    //             ->pushCriteria(app(RequestCriteria::class))
+    //             ->where([
+    //                 'lead_pipeline_id'       => $pipeline->id,
+    //                 'lead_pipeline_stage_id' => $stage->id,
+    //             ]);
+
+    //         if ($userIds = bouncer()->getAuthorizedUserIds()) {
+    //             $query->whereIn('leads.user_id', $userIds);
+    //         }
+
+    //         $stage->lead_value = (clone $query)->sum('lead_value');
+
+    //         $data[$stage->sort_order] = (new StageResource($stage))->jsonSerialize();
+
+    //         $data[$stage->sort_order]['leads'] = [
+    //             'data' => LeadResource::collection($paginator = $query->with([
+    //                 'tags', 'type', 'source', 'user',
+    //                 'person', 'person.organization',
+    //                 'pipeline', 'pipeline.stages',
+    //                 'stage', 'attribute_values',
+    //             ])->paginate(10)),
+
+    //             'meta' => [
+    //                 'current_page' => $paginator->currentPage(),
+    //                 'from'         => $paginator->firstItem(),
+    //                 'last_page'    => $paginator->lastPage(),
+    //                 'per_page'     => $paginator->perPage(),
+    //                 'to'           => $paginator->lastItem(),
+    //                 'total'        => $paginator->total(),
+    //             ],
+    //         ];
+    //     }
+
+    //     return response()->json($data);
+    // }
 
     /**
      * Show the form for creating a new resource.
@@ -300,38 +493,153 @@ class LeadController extends Controller
     /**
      * Update the lead stage.
      */
-    public function updateStage(int $id)
-    {
-        $this->validate(request(), [
-            'lead_pipeline_stage_id' => 'required',
-        ]);
+public function updateStage(int $id)
+{
+    $this->validate(request(), [
+        'lead_pipeline_stage_id' => 'required',
+    ]);
 
-        $lead = $this->leadRepository->findOrFail($id);
+    $lead = $this->leadRepository->findOrFail($id);
+    $pipeline = $this->pipelineRepository->find($lead->lead_pipeline_id);
 
-        $stage = $lead->pipeline->stages()
-            ->where('id', request()->input('lead_pipeline_stage_id'))
-            ->firstOrFail();
+    $currentStage = $lead->stage;
+    $newStage = $lead->pipeline->stages()
+        ->where('id', request('lead_pipeline_stage_id'))
+        ->firstOrFail();
 
-        Event::dispatch('lead.update.before', $id);
+    /* =====================================================
+       ROLE CHECK SERVICE (cleaned logic)
+    ===================================================== */
+    $user = auth()->user();
+    $isAdmin = $user->role?->name === 'Administrator';
+    $userRoleId = $user->role?->id;
 
-        $payload = request()->merge([
-            'entity_type'            => 'leads',
-            'lead_pipeline_stage_id' => $stage->id,
-        ])->only([
-            'closed_at',
-            'lost_reason',
-            'lead_pipeline_stage_id',
-            'entity_type',
-        ]);
+    $pipelineRoleId = $pipeline->role_id ?: null;
+    $stageRoleId = $newStage->role_id ?: null;
 
-        $lead = $this->leadRepository->update($payload, $id, ['lead_pipeline_stage_id']);
+    $isAllowManageLead = false;
 
-        Event::dispatch('lead.update.after', $lead);
-
-        return response()->json([
-            'message' => trans('admin::app.leads.update-success'),
-        ]);
+    if (!$isAdmin) {
+        // Pipeline + Stage restricted
+        if ($pipelineRoleId && $stageRoleId) {
+            if ($userRoleId !== $pipelineRoleId) {
+                return response()->json([
+                    'message' => 'You are not permitted to move leads in this pipeline'
+                ], 403);
+            }
+            if ($userRoleId !== $stageRoleId) {
+                return response()->json([
+                    'message' => 'You are not permitted to move lead to this stage'
+                ], 403);
+            }
+            $isAllowManageLead = true;
+        }
+        // Pipeline only
+        else if ($pipelineRoleId && !$stageRoleId) {
+            if ($userRoleId !== $pipelineRoleId) {
+                return response()->json([
+                    'message' => 'You are not permitted to move leads in this pipeline'
+                ], 403);
+            }
+            $isAllowManageLead = true;
+        }
+        // Stage only
+        else if (!$pipelineRoleId && $stageRoleId) {
+            if ($userRoleId !== $stageRoleId) {
+                return response()->json([
+                    'message' => 'You are not permitted to move lead to this stage'
+                ], 403);
+            }
+            $isAllowManageLead = true;
+        }
     }
+
+    /* =====================================================
+       OWNER LOCK
+    ===================================================== */
+    if (!$isAdmin && $lead->created_by !== $user->id && !$isAllowManageLead) {
+        return response()->json([
+            'message' => 'Only the lead owner can move this lead'
+        ], 403);
+    }
+
+    /* =====================================================
+       ILLEGAL STAGE SKIP PROTECTION
+    ===================================================== */
+    if (!$isAdmin) {
+        if (abs($currentStage->sort_order - $newStage->sort_order) !== 1) {
+            $this->logAudit(
+                $lead,
+                'illegal_stage_jump',
+                'User attempted to skip stages',
+                $currentStage,
+                $newStage
+            );
+
+            return response()->json([
+                'message' => 'Stage skipping is not allowed'
+            ], 403);
+        }
+    }
+
+    Event::dispatch('lead.update.before', $id);
+
+    $payload = request()->merge([
+        'entity_type'            => 'leads',
+        'lead_pipeline_stage_id' => $newStage->id,
+    ])->only([
+        'closed_at',
+        'lost_reason',
+        'lead_pipeline_stage_id',
+        'entity_type',
+    ]);
+
+    $lead = $this->leadRepository->update($payload, $id, ['lead_pipeline_stage_id']);
+
+    Event::dispatch('lead.update.after', $lead);
+
+    return response()->json([
+        'message' => trans('admin::app.leads.update-success'),
+    ]);
+}
+
+
+
+    //    public function updateStage(int $id)
+    // {
+    //     $this->validate(request(), [
+    //         'lead_pipeline_stage_id' => 'required',
+    //     ]);
+
+    //     $lead = $this->leadRepository->findOrFail($id);
+
+    //     $stage = $lead->pipeline->stages()
+    //         ->where('id', request()->input('lead_pipeline_stage_id'))
+    //         ->firstOrFail();
+
+    //     Event::dispatch('lead.update.before', $id);
+
+    //     $payload = request()->merge([
+    //         'entity_type'            => 'leads',
+    //         'lead_pipeline_stage_id' => $stage->id,
+    //     ])->only([
+    //         'closed_at',
+    //         'lost_reason',
+    //         'lead_pipeline_stage_id',
+    //         'entity_type',
+    //     ]);
+
+    //     $lead = $this->leadRepository->update($payload, $id, ['lead_pipeline_stage_id']);
+
+    //     Event::dispatch('lead.update.after', $lead);
+
+    //     return response()->json([
+    //         'message' => trans('admin::app.leads.update-success'),
+    //     ]);
+    // }
+
+
+
 
     /**
      * Search person results.
@@ -378,29 +686,75 @@ class LeadController extends Controller
     /**
      * Mass update the specified resources.
      */
-    public function massUpdate(MassUpdateRequest $massUpdateRequest): JsonResponse
+    // public function massUpdate(MassUpdateRequest $massUpdateRequest): JsonResponse
+    // {
+    //     $leads = $this->leadRepository->findWhereIn('id', $massUpdateRequest->input('indices'));
+
+    //     try {
+    //         foreach ($leads as $lead) {
+    //             Event::dispatch('lead.update.before', $lead->id);
+
+    //             $lead = $this->leadRepository->find($lead->id);
+
+    //             $lead?->update(['lead_pipeline_stage_id' => $massUpdateRequest->input('value')]);
+
+    //             Event::dispatch('lead.update.before', $lead->id);
+    //         }
+
+    //         return response()->json([
+    //             'message' => trans('admin::app.leads.update-success'),
+    //         ]);
+    //     } catch (\Exception $th) {
+    //         return response()->json([
+    //             'message' => trans('admin::app.leads.update-failed'),
+    //         ], 400);
+    //     }
+    // }
+
+        public function massUpdate(MassUpdateRequest $massUpdateRequest): JsonResponse
     {
-        $leads = $this->leadRepository->findWhereIn('id', $massUpdateRequest->input('indices'));
+        $leads = $this->leadRepository->findWhereIn(
+            'id',
+            $massUpdateRequest->input('indices')
+        );
 
-        try {
-            foreach ($leads as $lead) {
-                Event::dispatch('lead.update.before', $lead->id);
+        foreach ($leads as $lead) {
 
-                $lead = $this->leadRepository->find($lead->id);
+            $currentStage = $lead->stage;
 
-                $lead?->update(['lead_pipeline_stage_id' => $massUpdateRequest->input('value')]);
+            $newStage = $lead->pipeline->stages()
+                ->where('id', $massUpdateRequest->input('value'))
+                ->first();
 
-                Event::dispatch('lead.update.before', $lead->id);
+            if (! $newStage || abs($currentStage->sort_order - $newStage->sort_order) !== 1) {
+
+                $this->logAudit(
+                    $lead,
+                    'mass_update_blocked',
+                    'Mass update blocked by policy',
+                    $currentStage,
+                    $newStage
+                );
+
+                continue;
             }
 
-            return response()->json([
-                'message' => trans('admin::app.leads.update-success'),
+            $lead->update([
+                'lead_pipeline_stage_id' => $newStage->id
             ]);
-        } catch (\Exception $th) {
-            return response()->json([
-                'message' => trans('admin::app.leads.update-failed'),
-            ], 400);
+
+            $this->logAudit(
+                $lead,
+                'mass_stage_change',
+                'Lead updated via mass update',
+                $currentStage,
+                $newStage
+            );
         }
+
+        return response()->json([
+            'message' => 'Mass update completed'
+        ]);
     }
 
     /**
@@ -730,5 +1084,23 @@ class LeadController extends Controller
         }
 
         return $leads;
+    }
+
+        /* ============================================================
+       ✅ AUDIT HELPER
+    ============================================================ */
+
+    private function logAudit($lead, $action, $message, $from = null, $to = null)
+    {
+        LeadAuditLog::create([
+            'lead_id'       => $lead->id,
+            'user_id'       => auth()->id(),
+            'action'        => $action,
+            'message'       => $message,
+            'from_stage_id' => $from?->id,
+            'to_stage_id'   => $to?->id,
+            'payload'       => request()->all(),
+            'ip_address'    => request()->ip(),
+        ]);
     }
 }

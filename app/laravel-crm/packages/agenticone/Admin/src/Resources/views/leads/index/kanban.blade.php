@@ -10,6 +10,39 @@
 
 {!! view_render_event('admin.leads.index.kanban.after') !!}
 
+@pushOnce('styles')
+<style>
+/* Rollback animations */
+.rollback-shake {
+    animation: rollShake 0.45s ease-in-out;
+}
+@keyframes rollShake {
+    0% { transform: translateX(0); }
+    20% { transform: translateX(-6px); }
+    40% { transform: translateX(6px); }
+    60% { transform: translateX(-4px); }
+    80% { transform: translateX(4px); }
+    100% { transform: translateX(0); }
+}
+
+.rollback-fade {
+    animation: rollFade 0.35s forwards;
+}
+@keyframes rollFade {
+    from { opacity: 1; transform: scale(1); }
+    to { opacity: 0; transform: scale(0.98); }
+}
+
+.rollback-slide {
+    animation: rollSlide 0.45s ease-out;
+}
+@keyframes rollSlide {
+    from { transform: translateY(-6px); opacity: 0.6; }
+    to { transform: translateY(0); opacity: 1; }
+}
+</style>
+@endPushOnce
+
 @pushOnce('scripts')
     <script
         type="text/x-template"
@@ -32,6 +65,7 @@
                     <div
                         class="flex min-w-[275px] max-w-[275px] flex-col gap-1 rounded-lg border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900"
                         v-for="(stage, index) in stageLeads"
+                        :key="stage.id"
                     >
                         {!! view_render_event('admin.leads.index.kanban.content.stage.header.before') !!}
 
@@ -124,6 +158,7 @@
                                 {!! view_render_event('admin.leads.index.kanban.content.stage.body.card.before') !!}
 
                                 <a
+                                    :id="'lead-card-' + element.id"
                                     class="lead-item flex cursor-pointer flex-col gap-5 rounded-md border border-gray-100 bg-gray-50 p-2 dark:border-gray-400 dark:bg-gray-400"
                                     :href="'{{ route('admin.leads.view', 'replaceId') }}'.replace('replaceId', element.id)"
                                 >
@@ -339,6 +374,7 @@
 
                     isLoading: true,
 
+                    // keep mapping for tag text colors
                     tagTextColor: {
                         '#FEE2E2': '#DC2626',
                         '#FFEDD5': '#EA580C',
@@ -346,6 +382,13 @@
                         '#FEF9C3': '#CA8A04',
                         '#ECFCCB': '#65A30D',
                         '#DCFCE7': '#16A34A',
+                    },
+
+                    // temporary storage to rollback
+                    __rollback: {
+                        oldStageSortOrder: null,
+                        oldIndex: null,
+                        movedLead: null,
                     },
                 };
             },
@@ -524,52 +567,185 @@
                 },
 
                 /**
-                 * Updates the stage with the latest lead data.
+                 * Robust handleUpdate: captures pre-move state and performs animated rollback on failure (403 included).
                  *
-                 * @param {object} stage - The stage object.
-                 * @param {object} event - The event object.
-                 * @returns {void}
+                 * @param {object} stage - The target stage object (where change occurred)
+                 * @param {object} event - The draggable change event
                  */
                 handleUpdate(stage, event) {
-                    if (event.moved) {
+                    if (! event) return;
+
+                    // ---------- moved (native reorder between columns or lists) ----------
+                    if (event.moved && event.moved.element) {
+                        // Normal move - handled in moved branch in previous implementation, but for safety ignore here
                         return;
                     }
 
-                    if (
-                        (stage.code === "won" || stage.code === "lost")
-                        && event.added
-                        && event.added.element
-                    ) {
-                        this.finalized.lead = event.added.element;
+                    // ---------- removed (leaving a column) -> store previous info for rollback ----------
+                    if (event.removed && event.removed.element) {
+                        // Save old stage info for rollback in case update fails later
+                        try {
+                            // event.from is the DOM element for the list; we try to get the stage object stored on that vue list
+                            const fromVue = event.from.__vue__;
+                            if (fromVue && fromVue.stage) {
+                                this.__rollback.oldStageSortOrder = fromVue.stage.sort_order;
+                            } else {
+                                // fallback: try to locate by finding which stage had this element id
+                                for (let [so, s] of Object.entries(this.stageLeads)) {
+                                    if (s.leads?.data?.some(l => l.id === event.removed.element.id)) {
+                                        this.__rollback.oldStageSortOrder = so;
+                                        break;
+                                    }
+                                }
+                            }
 
-                        this.finalized.stage = stage;
+                            this.__rollback.oldIndex = event.removed.oldIndex ?? null;
+                            this.__rollback.movedLead = event.removed.element;
+                        } catch (e) {
+                            // ignore
+                        }
 
-                        this.toggleStageUpdateModal();
-
+                        // adjust removed stage totals optimistically (we do this here because removed event fired)
+                        try {
+                            const removedStage = this.stageLeads[stage.sort_order];
+                            removedStage.lead_value = parseFloat(removedStage.lead_value) - parseFloat(event.removed.element.lead_value);
+                            removedStage.leads.meta.total = Math.max(0, (removedStage.leads.meta.total ?? 1) - 1);
+                        } catch (e) {}
                         return;
                     }
 
-                    if (event.removed) {
-                        stage.lead_value = parseFloat(stage.lead_value) - parseFloat(event.removed.element.lead_value);
+                    // ---------- added (a card arrived to this stage) ----------
+                    if (event.added && event.added.element) {
+                        const addedLead = event.added.element;
 
-                        this.stageLeads[stage.sort_order].leads.meta.total = this.stageLeads[stage.sort_order].leads.meta.total - 1;
+                        // If moving to 'won' or 'lost', open modal for extra info then revert until modal submitted
+                        if ((stage.code === "won" || stage.code === "lost")) {
+                            // store for modal
+                            this.finalized.lead = addedLead;
+                            this.finalized.stage = stage;
 
-                        return;
-                    }
+                            // remove optimistically added element (modal will complete the update)
+                            const idx = this.stageLeads[stage.sort_order].leads.data.findIndex(l => l.id === addedLead.id);
+                            if (idx !== -1) this.stageLeads[stage.sort_order].leads.data.splice(idx, 1);
 
-                    stage.lead_value = parseFloat(stage.lead_value) + parseFloat(event.added.element.lead_value);
+                            this.toggleStageUpdateModal();
+                            return;
+                        }
 
-                    this.stageLeads[stage.sort_order].leads.meta.total = this.stageLeads[stage.sort_order].leads.meta.total + 1;
+                        // Increase stage totals optimistically
+                        try {
+                            this.stageLeads[stage.sort_order].lead_value = parseFloat(this.stageLeads[stage.sort_order].lead_value) + parseFloat(addedLead.lead_value);
+                            this.stageLeads[stage.sort_order].leads.meta.total = (this.stageLeads[stage.sort_order].leads.meta.total ?? 0) + 1;
+                        } catch (e) {}
 
-                    this.updateStage('{{ route('admin.leads.stage.update', '__LEAD_ID__') }}'.replace('__LEAD_ID__', event.added.element.id), {
-                        'lead_pipeline_stage_id': stage.id
-                    })
-                        .then(response => {
-                            this.$emitter.emit('add-flash', { type: 'success', message: response.data.message });
+                        // If we have rollback info from previous removed event, prefer that as oldStage
+                        const movedLead = addedLead;
+                        const oldStageSortOrder = this.__rollback.oldStageSortOrder;
+                        const oldIndex = this.__rollback.oldIndex;
+
+                        // persist to backend
+                        this.updateStage('{{ route('admin.leads.stage.update', '__LEAD_ID__') }}'.replace('__LEAD_ID__', movedLead.id), {
+                            'lead_pipeline_stage_id': stage.id
                         })
-                        .catch(error => {
-                            this.$emitter.emit('add-flash', { type: 'error', message: error.response.data.message });
-                        });;
+                            .then(response => {
+                                // success - clear rollback buffer and show success
+                                this.__rollback.oldStageSortOrder = null;
+                                this.__rollback.oldIndex = null;
+                                this.__rollback.movedLead = null;
+
+                                this.$emitter.emit('add-flash', { type: 'success', message: response.data.message });
+
+                                // update local lead pipeline id if present
+                                movedLead.lead_pipeline_stage_id = stage.id;
+                            })
+                            .catch(error => {
+                                // On error — specifically handle 403 or others — perform animated rollback
+                                const status = error.response?.status;
+                                const message = error.response?.data?.message ?? 'Stage update failed.';
+
+                                // DOM element for the moved card in the new stage
+                                const cardId = 'lead-card-' + movedLead.id;
+                                const cardEl = document.getElementById(cardId);
+
+                                // Add shake animation
+                                if (cardEl) {
+                                    cardEl.classList.add('rollback-shake');
+                                }
+
+                                // After brief shake, fade out then revert data
+                                setTimeout(() => {
+                                    if (cardEl) cardEl.classList.add('rollback-fade');
+                                }, 300);
+
+                                // After fade completes, actually revert data model and animate restored card
+                                setTimeout(() => {
+                                    // 1) Remove from new stage's data
+                                    const newStageObj = this.stageLeads[stage.sort_order];
+                                    if (newStageObj && newStageObj.leads?.data) {
+                                        const idxNew = newStageObj.leads.data.findIndex(l => l.id === movedLead.id);
+                                        if (idxNew !== -1) {
+                                            newStageObj.leads.data.splice(idxNew, 1);
+                                            newStageObj.leads.meta.total = Math.max(0, (newStageObj.leads.meta.total ?? 1) - 1);
+                                            newStageObj.lead_value = parseFloat(newStageObj.lead_value) - parseFloat(movedLead.lead_value);
+                                        }
+                                    }
+
+                                    // 2) Try to put back into old stage at original position
+                                    const oldSo = oldStageSortOrder ?? Object.keys(this.stageLeads).find(so =>
+                                        this.stageLeads[so].leads?.data?.some(l => l.id === movedLead.id)
+                                    );
+
+                                    if (oldSo && this.stageLeads[oldSo]) {
+                                        const oldStageObj = this.stageLeads[oldSo];
+
+                                        if (! oldStageObj.leads) {
+                                            oldStageObj.leads = { data: [], meta: { total: 0 } };
+                                        }
+
+                                        // Insert at oldIndex if present else at start
+                                        const insertAt = (typeof oldIndex === 'number') ? Math.min(Math.max(0, oldIndex), oldStageObj.leads.data.length) : 0;
+                                        oldStageObj.leads.data.splice(insertAt, 0, movedLead);
+                                        oldStageObj.leads.meta.total = (oldStageObj.leads.meta.total ?? 0) + 1;
+                                        oldStageObj.lead_value = parseFloat(oldStageObj.lead_value) + parseFloat(movedLead.lead_value);
+                                    } else {
+                                        // Fallback: refresh entire board if we can't determine old stage
+                                        this.get().then(response => {
+                                            for (let [sortOrder, data] of Object.entries(response.data)) {
+                                                this.stageLeads[sortOrder] = data;
+                                            }
+                                        });
+                                    }
+
+                                    // After restoring data, run slide animation on restored card
+                                    this.$nextTick(() => {
+                                        const restoredEl = document.getElementById(cardId);
+                                        if (restoredEl) {
+                                            // remove fade and shake (if any) then add slide
+                                            restoredEl.classList.remove('rollback-fade', 'rollback-shake');
+                                            restoredEl.classList.add('rollback-slide');
+
+                                            // remove slide class after animation completes
+                                            setTimeout(() => restoredEl.classList.remove('rollback-slide'), 500);
+                                        }
+                                    });
+
+                                    // show flash message
+                                    this.$emitter.emit('add-flash', {
+                                        type: 'error',
+                                        message: message || (status === 403 ? 'You are not allowed to move this lead.' : 'Stage update failed.')
+                                    });
+
+                                    // Clear rollback buffer
+                                    this.__rollback.oldStageSortOrder = null;
+                                    this.__rollback.oldIndex = null;
+                                    this.__rollback.movedLead = null;
+                                }, 700); // wait for fade
+                            });
+
+                        return;
+                    }
+
+                    // If event.removed handled above, event.added handled above; other events ignored
                 },
 
                 /**
@@ -581,6 +757,7 @@
                  * @returns {Promise} The promise object representing the request.
                  */
                 updateStage(url, params) {
+                    // Using this.$axios to match existing app pattern (axios instance configured)
                     return this.$axios.put(url, params);
                 },
 
@@ -606,7 +783,7 @@
                             this.$emitter.emit('add-flash', { type: 'success', message: response.data.message });
                         })
                         .catch(error => {
-                            this.$emitter.emit('add-flash', { type: 'error', message: error.response.data.message });
+                            this.$emitter.emit('add-flash', { type: 'error', message: error.response?.data?.message ?? 'Stage update failed' });
                         }).finally(() => {
                             this.finalized.updating = false;
                         });

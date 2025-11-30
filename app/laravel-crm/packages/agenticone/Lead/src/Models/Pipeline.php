@@ -19,7 +19,7 @@ class Pipeline extends Model implements PipelineContract
         'name',
         'rotten_days',
         'is_default',
-         'role_id',
+        'role_id',
     ];
 
     public function role()

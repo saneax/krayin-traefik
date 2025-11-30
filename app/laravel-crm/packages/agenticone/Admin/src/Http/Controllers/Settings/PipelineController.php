@@ -57,6 +57,9 @@ class PipelineController extends Controller
         ]);
 
         Event::dispatch('settings.pipeline.create.before');
+        // echo "<pre>";
+        // print_r($request->all());
+        // exit();
 
         $pipeline = $this->pipelineRepository->create($request->all());
 
