@@ -94,7 +94,7 @@ public function index()
      * ADMIN → See default pipeline
      * --------------------------------------
      */
-    if ($user->role?->name === 'Administrator') {
+    if ($user->role?->name === 'Administrator'|| $user->role?->name === 'admin-role') {
         $pipeline = $this->pipelineRepository->getDefaultPipeline();
     } else {
         /**
@@ -104,19 +104,26 @@ public function index()
          *  - role_id = null (public)
          * --------------------------------------
          */
-        $allowedPipelines = $this->pipelineRepository->findWhere([
-            ['role_id', '=', $user->role_id],
-        ]);
+            $allowedPipelines = $this->pipelineRepository->findWhere([
+                ['role_id', '=', $user->role_id],
+            ]);
 
-        $publicPipelines = $this->pipelineRepository->findWhere([
-            ['role_id', '=', null],
-        ]);
+            // Pipelines where ANY stage is assigned to the user's role
+            $stageRolePipelines = $this->pipelineRepository->with(['stages' => function ($q) use ($user) {
+                $q->where('role_id', $user->role_id);
+            }])->all()->filter(function ($pipeline) {
+                return $pipeline->stages->isNotEmpty();
+            });
 
-        $pipelines = $allowedPipelines->merge($publicPipelines);
+            // Merge & remove duplicates by pipeline id
+            $pipelines = $allowedPipelines
+                ->merge($stageRolePipelines)
+                ->unique('id')
+                ->values();
 
-        // fallback if no pipelines match
-        $pipeline = $pipelines->first() ?? $this->pipelineRepository->getDefaultPipeline();
-    }
+            // fallback if empty
+            $pipeline = $pipelines->first() ?? $this->pipelineRepository->getDefaultPipeline();
+                }
 
     /**
      * --------------------------------------
@@ -128,13 +135,13 @@ public function index()
         $selected = $this->pipelineRepository->find($requestedId);
 
         // if admin OR selected pipeline is allowed
-        if (
-            $user->role?->name === 'Administrator'
-            || $selected?->role_id === null
-            || $selected?->role_id === $user->role_id
-        ) {
+        // if (
+        //     $user->role?->name === 'Administrator'
+        //     || $selected?->role_id === null
+        //     || $selected?->role_id === $user->role_id
+        // ) {
             $pipeline = $selected;
-        }
+        // }
     }
 
     return view('admin::leads.index', [
@@ -207,19 +214,29 @@ public function get(): JsonResponse
     }
 
     if (!$pipeline) {
-        if ($user->role?->name === 'Administrator') {
+        if ($user->role?->name === 'Administrator' || $user->role?->name === 'admin-role' ) {
             $pipeline = $this->pipelineRepository->getDefaultPipeline();
         } else {
             // Allowed pipelines (role-based + public)
-            $allowed = $this->pipelineRepository->findWhere([
+            $allowedPipelines = $this->pipelineRepository->findWhere([
                 ['role_id', '=', $user->role_id],
             ]);
 
-            $public = $this->pipelineRepository->findWhere([
-                ['role_id', '=', null],
-            ]);
+            // Pipelines where ANY stage is assigned to the user's role
+            $stageRolePipelines = $this->pipelineRepository->with(['stages' => function ($q) use ($user) {
+                $q->where('role_id', $user->role_id);
+            }])->all()->filter(function ($pipeline) {
+                return $pipeline->stages->isNotEmpty();
+            });
 
-            $pipeline = $allowed->merge($public)->first();
+            // Merge & remove duplicates by pipeline id
+            $pipelines = $allowedPipelines
+                ->merge($stageRolePipelines)
+                ->unique('id')
+                ->values();
+
+            // fallback if empty
+            $pipeline = $pipelines->first() ?? $this->pipelineRepository->getDefaultPipeline();
         }
     }
 
@@ -501,35 +518,44 @@ public function updateStage(int $id)
 
     $lead = $this->leadRepository->findOrFail($id);
     $pipeline = $this->pipelineRepository->find($lead->lead_pipeline_id);
+    //echo "<pre>";
+    //print_r($pipeline);
 
     $currentStage = $lead->stage;
     $newStage = $lead->pipeline->stages()
         ->where('id', request('lead_pipeline_stage_id'))
         ->firstOrFail();
 
+    //echo "<pre>";
+    //print_r($newStage);
+
     /* =====================================================
        ROLE CHECK SERVICE (cleaned logic)
     ===================================================== */
     $user = auth()->user();
-    $isAdmin = $user->role?->name === 'Administrator';
+    $isAdmin = 0;
+    if($user->role?->name === 'Administrator' || $user->role?->name ===  'admin-role' || $lead->created_by === $user->id)
+        {
+            $isAdmin = 1;
+        }
+    //echo $isAdmin;
+    //echo "<pre> is admin";
     $userRoleId = $user->role?->id;
-
+    //echo "<pre>User Role ID is";
     $pipelineRoleId = $pipeline->role_id ?: null;
+    //echo "<pre>pipe line Role Id is ";
     $stageRoleId = $newStage->role_id ?: null;
+    //echo "<pre>stage Role Id is";
+    //exit();
 
     $isAllowManageLead = false;
 
     if (!$isAdmin) {
         // Pipeline + Stage restricted
         if ($pipelineRoleId && $stageRoleId) {
-            if ($userRoleId !== $pipelineRoleId) {
+            if ($userRoleId !== $pipelineRoleId && $userRoleId !== $stageRoleId) {
                 return response()->json([
                     'message' => 'You are not permitted to move leads in this pipeline'
-                ], 403);
-            }
-            if ($userRoleId !== $stageRoleId) {
-                return response()->json([
-                    'message' => 'You are not permitted to move lead to this stage'
                 ], 403);
             }
             $isAllowManageLead = true;

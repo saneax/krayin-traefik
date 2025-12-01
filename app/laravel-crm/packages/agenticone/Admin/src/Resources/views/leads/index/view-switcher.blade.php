@@ -6,7 +6,7 @@
 
     $pipelineRepo = app('agenticone\Lead\Repositories\PipelineRepository');
 
-    if ($roleName === 'administrator') {
+    if ($roleName === 'administrator'|| $roleName === 'admin-role') {
         // Admin → See all pipelines
         $pipelines = $pipelineRepo->all();
     } else {
